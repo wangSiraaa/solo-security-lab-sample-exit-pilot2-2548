@@ -138,12 +138,16 @@ labbench/
   store.py       # 随机 ID、摘要、带文件锁的 JSON 存储、JSONL
   identity.py    # School、HolderDevice、模拟 ProofOracle、Registry
   privacy.py     # 最小公开回单簿
-  bench.py       # 实验台策略、开席/操作/中断/交席/接手/退席状态机
-  lab.py         # 参与方装配、发证、换卡、学校导出
+  bench.py       # 实验台策略、开席/操作/中断/交席/接手/退席状态机、校准生效与测量钳制
+  calibration.py # 设备员档案、校准配置合规校验、当班写入窗口、装机单与原件备份
+  lab.py         # 参与方装配、发证、换卡、学校导出、校准装机门面
   scenarios.py   # 题目完整剧情、攻击用例、隐私审计、遗失演示
   cli.py         # python -m labbench ...
 tests/
   test_labbench.py
+  test_calibration.py
+known_issues/
+  released.py    # 随仓短例：放弃中断操作退席必须结清未结交席回单
 demo.py
 run_demo.sh
 ```
@@ -183,7 +187,44 @@ handoff_code, receipt = lab.bench_a.create_handoff_receipt(token, "bench_b")
 
 ---
 
-## 5. 安全边界与后续生产化
+## 5. 放弃退席与校准装机
+
+### 5.1 放弃退席必须结清待交回单
+
+`Bench.exit_seat(..., abandon_interrupted=True)` 在学员主动放弃中断操作时，除了把操作置为 `abandoned`、席位置为 `closed`，还会把该席位名下所有仍为 `unsettled` 的交席回单当场结清为终态 `abandoned`。
+
+- 退席可重试且幂等：重复退席返回同一公开回单，已结清回单不会重新变回 `unsettled`。
+- 终态回单（`accepted` / `superseded` / `abandoned`）都不能再被 `consume_handoff_receipt` 接手，同一旧工件不会变成新的待交。
+- `known_issues/released.py` 是这条规则的随仓短例；`python3 known_issues/released.py` 必须退出码 0。
+
+### 5.2 校准配置装机（`labbench/calibration.py`）
+
+设备员只能在样件交接确实结清后改装校准配置。`CalibrationManager.install_calibration()` 按顺序校验，任一不过即拒绝并独立留痕（拒绝事务与装机事务分开提交，拒绝不消耗窗口、不改学员样件）：
+
+1. 当班班次仍有效，且该台在班内；
+2. 该台当班唯一写入窗口仍为 `open`（一次成功装机即 `consumed`；关闭共有校验口后全台不可装）；
+3. 设备员在岗，且其岗位权限覆盖配置涉及的**全部**受保护刻度组（`rotary-current`、`insulation-threshold`）；
+4. 配置已批准，机器版型与目标台一致，接口在版型兼容矩阵内（`legacy-bench-v0` 只接受 `legacy`）；
+5. 关联工件的交席回单不在 `unsettled`——待交只作为阻断条件，**不会**被解释成可以清掉学员原样本。
+
+合规装机才实际写入：
+
+- 装机单含装机单号、当班核验材料号、完整配置、上一份配置的原件备份、关联工件号与时间戳，可按单号 `read_install_order()` 读回；
+- 每台实验台开班时各发一套互不相同的值班核验材料，两台不能共用；
+- `Bench.apply_calibration()` 按装机单号留生效痕迹，`advance_sample()` 只对生效配置做刻度上限钳制，读数事件同时保留 `raw_reading` 与 `calibration_order_id`；未成功装机的台走基线读数。
+
+### 5.3 两条当班部署路线（任选其一）
+
+| 路线 | 共用练习台（bench_a） | 旧接口复验 | 对外承诺时点 |
+|---|---|---|---|
+| A. 合规兼容配置 | 关共有校验口前装 `legacy` 接口、版型兼容的配置 | 留在原机上 | 校验口关闭前装机成功即可承诺 |
+| B. 当班更严格档次 | 装 `v2` 接口、上限更严的新配置（刻度上限当班生效） | 改送已准备用台 bench_b，用该台独立窗口与核验材料 | 两台各自装机均成功后才能承诺 |
+
+两条路线均由 `tests/test_calibration.py` 的 `DeploymentRouteTests` 覆盖。
+
+---
+
+## 6. 安全边界与后续生产化
 
 当前存储中的 `*_secret`、席位能力串和交接码是本地模拟能力凭证；运行目录权限设为 `0600`，但不应把 `runtime/` 公开或提交。
 

@@ -6,12 +6,19 @@ from pathlib import Path
 from typing import Any
 
 from .bench import Bench
+from .calibration import CalibrationManager
 from .identity import HolderDevice, ProofOracle, Registry, School
 from .privacy import PublicReceiptBook
 from .store import new_id, utc_now
 
 REQUIRED_QUALIFICATION = "practical-power"
 COMMON_NAME = "张伟"
+
+# 各台机器版型；旧接口复验只能留在版型/接口兼容的台面上。
+BENCH_MACHINE_MODELS = {
+    "bench_a": "shared-bench-v1",
+    "bench_b": "backup-bench-v1",
+}
 
 
 class Lab:
@@ -32,6 +39,8 @@ class Lab:
         self.receipt_book = PublicReceiptBook(self.root / "public" / "receipts.jsonl")
         self.bench_a = Bench("bench_a", self.root)
         self.bench_b = Bench("bench_b", self.root)
+        self.calibration = CalibrationManager(self.root / "calibration" / "install_orders.json")
+        self.machine_models = dict(BENCH_MACHINE_MODELS)
 
         if self.mode == "holder":
             self.oracle = ProofOracle(self.root / "cardholder_oracle.json")
@@ -206,3 +215,38 @@ class Lab:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return data
+
+    # ---------- 校准装机 ----------
+
+    def bench(self, bench_id: str) -> Bench:
+        if bench_id == "bench_a":
+            return self.bench_a
+        if bench_id == "bench_b":
+            return self.bench_b
+        raise KeyError(bench_id)
+
+    def install_calibration(
+        self,
+        *,
+        shift_id: str,
+        bench_id: str,
+        officer_id: str,
+        config_id: str,
+        workpiece_id: str | None = None,
+    ) -> dict[str, Any]:
+        """设备端装机门面：先核交接状态与设备权，合规才写入并在台面生效。
+
+        待交记录只作为阻断条件，不会被解释成清除学员原样本的许可。
+        """
+        bench = self.bench(bench_id)
+        order = self.calibration.install_calibration(
+            shift_id=shift_id,
+            bench_id=bench_id,
+            machine_model=self.machine_models[bench_id],
+            officer_id=officer_id,
+            config_id=config_id,
+            bench_state=bench.read_state(),
+            workpiece_id=workpiece_id,
+        )
+        bench.apply_calibration(order)
+        return order

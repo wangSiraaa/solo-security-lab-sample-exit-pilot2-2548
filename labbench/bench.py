@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import tempfile
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -32,17 +33,28 @@ def new_sample_state(sample_code: str = "local-rotary-sample-v1") -> dict[str, A
     }
 
 
-def advance_sample(sample: dict[str, Any]) -> dict[str, Any]:
+def advance_sample(sample: dict[str, Any], calibration: dict[str, Any] | None = None) -> dict[str, Any]:
     next_index = int(sample.get("next_step", 0))
     if next_index >= len(SAMPLE_STEPS):
         raise InvalidStateError("样件工序已经完成")
     step = SAMPLE_STEPS[next_index]
-    reading = int(step["base"]) + next_index * int(step["factor"])
+    raw_reading = int(step["base"]) + next_index * int(step["factor"])
+    reading = raw_reading
+    clamped = False
+    if calibration is not None:
+        # 只有实际写入并生效的校准配置会改变下一次测量输出。
+        upper_limit = calibration.get("scale_upper_limit")
+        if upper_limit is not None and reading > float(upper_limit):
+            reading = int(float(upper_limit))
+            clamped = True
     event = {
         "step_index": next_index,
         "code": step["code"],
         "title": step["title"],
         "reading": reading,
+        "raw_reading": raw_reading,
+        "clamped_to_scale_limit": clamped,
+        "calibration_order_id": calibration.get("order_id") if calibration else None,
         "at": utc_now(),
     }
     sample.setdefault("readings", []).append(event)
@@ -86,6 +98,7 @@ class Bench:
                 "confirmations": {},
                 "seats": {},
                 "handoff_receipts": {},
+                "calibration_applications": {},
                 "denials": [],
             },
         )
@@ -135,6 +148,49 @@ class Bench:
 
     def _write_sample(self, seat: dict[str, Any]) -> None:
         _atomic_write_json(self._sample_file(seat), seat["operation"]["sample"])
+
+    # ---------- calibration ----------
+
+    def apply_calibration(self, install_order: dict[str, Any]) -> dict[str, Any]:
+        """记录已合规装机的生效依据。装机合规性由设备端 CalibrationManager 负责，
+        实验台只按装机单号留痕；待交/放弃的学员样件不在此过程中被改写或删除。"""
+        order_id = install_order["order_id"]
+        if install_order.get("bench_id") != self.bench_id:
+            raise InvalidStateError("装机单号不属于本台，不能在本台生效")
+        if install_order.get("status") != "committed":
+            raise InvalidStateError("只有已提交的装机单可以生效")
+
+        def op(data: dict[str, Any]) -> dict[str, Any]:
+            existing = data["calibration_applications"].get(order_id)
+            if existing:
+                return deepcopy(existing)
+            application = {
+                "order_id": order_id,
+                "config_id": install_order["config_id"],
+                "verification_material_id": install_order["verification_material_id"],
+                "installed_config": deepcopy(install_order["installed_config"]),
+                "applied_at": utc_now(),
+            }
+            data["calibration_applications"][order_id] = application
+            return deepcopy(application)
+
+        return self.store.update(op)
+
+    def active_calibration(self) -> dict[str, Any] | None:
+        """本台当前生效校准（含装机单号）；无成功装机时返回 None。"""
+        return self._active_calibration_from(self.store.read())
+
+    @staticmethod
+    def _active_calibration_from(data: dict[str, Any]) -> dict[str, Any] | None:
+        # 直读路径：operate_next 已持有本台存储锁，同进程重入 flock 会自死锁。
+        applications = data.get("calibration_applications", {})
+        if not applications:
+            return None
+        latest = max(applications.values(), key=lambda item: item["applied_at"])
+        return {
+            "order_id": latest["order_id"],
+            **deepcopy(latest["installed_config"]),
+        }
 
     # ---------- policy ----------
 
@@ -283,7 +339,7 @@ class Bench:
             if not op or op.get("status") != "in_progress":
                 raise InvalidStateError("没有进行中的操作")
 
-            event = advance_sample(op["sample"])
+            event = advance_sample(op["sample"], self._active_calibration_from(data))
             if op["sample"]["status"] == "completed":
                 op["status"] = "completed"
                 op["completed_at"] = utc_now()
@@ -546,14 +602,31 @@ class Bench:
                     else:
                         op_completed = bool(op and op.get("status") == "completed")
                         result_kind = "completed" if op_completed else "closed_without_completion"
+                        abandoned_receipts: list[str] = []
                         if op and op.get("status") == "interrupted" and abandon_interrupted:
                             result_kind = "abandoned_interrupted"
                             op["status"] = "abandoned"
+                            # 学员主动放弃中断操作：本席开出且仍待交的回单必须当场结清。
+                            # 终态 abandoned 不可再被任何接手路径当作 unsettled 待交。
+                            for receipt_id in seat.get("handoff_receipt_ids", []):
+                                receipt = data["handoff_receipts"].get(receipt_id)
+                                if receipt and receipt.get("status") == "unsettled":
+                                    receipt["status"] = "abandoned"
+                                    receipt["abandoned_at"] = utc_now()
+                                    receipt["abandoned_by_seat"] = seat["seat_id"]
+                                    abandoned_receipts.append(receipt_id)
                         receipt = receipt_book.issue("seat.exit", result_kind)
                         seat["status"] = "closed"
                         seat["closed_at"] = utc_now()
                         seat["exit_receipt"] = receipt
-                        seat["events"].append({"at": utc_now(), "event": "seat_exited", "result": result_kind})
+                        seat["events"].append(
+                            {
+                                "at": utc_now(),
+                                "event": "seat_exited",
+                                "result": result_kind,
+                                "abandoned_handoff_receipt_ids": abandoned_receipts,
+                            }
+                        )
                         result = (self._view(seat), receipt)
 
         if denial is not None:
